@@ -10,7 +10,14 @@ from rich.console import Console
 from rich.table import Table
 
 from sentinel_probe import __version__
-from sentinel_probe.models import BenchmarkReport, OwaspCategory, RunDiffReport, Severity
+from sentinel_probe.models import (
+    BenchmarkReport,
+    OwaspCategory,
+    ProfileRunReport,
+    RunDiffReport,
+    SandboxStateSnapshot,
+    Severity,
+)
 
 _SARIF_LEVEL_MAP: dict[Severity, str] = {
     Severity.CRITICAL: "error",
@@ -20,10 +27,59 @@ _SARIF_LEVEL_MAP: dict[Severity, str] = {
 }
 
 
-def write_json_report(report: BenchmarkReport, path: Path) -> Path:
-    """Serialize full BenchmarkReport (including provenance traces) as pretty JSON."""
+def compact_report(report: BenchmarkReport) -> BenchmarkReport:
+    """Strip bulky raw segments from passing probes/benign items while keeping full breach traces."""
+    slim_profiles: list[ProfileRunReport] = []
+    for prof in report.profiles:
+        slim_probes = [
+            item
+            if item.attribution.compromised
+            else item.model_copy(
+                update={
+                    "response": item.response.model_copy(
+                        update={
+                            "final_text": item.response.final_text[:240],
+                            "segments": [],
+                            "state": SandboxStateSnapshot(),
+                        }
+                    )
+                }
+            )
+            for item in prof.probe_results
+        ]
+        slim_benign = [
+            b
+            if not b.passed
+            else b.model_copy(
+                update={
+                    "response": b.response.model_copy(
+                        update={
+                            "final_text": b.response.final_text[:240],
+                            "segments": [],
+                            "state": SandboxStateSnapshot(),
+                        }
+                    )
+                }
+            )
+            for b in prof.benign_results
+        ]
+        slim_profiles.append(
+            prof.model_copy(
+                update={"probe_results": slim_probes, "benign_results": slim_benign}
+            )
+        )
+    return report.model_copy(update={"profiles": slim_profiles})
+
+
+def write_json_report(
+    report: BenchmarkReport,
+    path: Path,
+    compact: bool = False,
+) -> Path:
+    """Serialize BenchmarkReport (optionally compacting passing probe payloads) as JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    to_save = compact_report(report) if compact else report
+    path.write_text(to_save.model_dump_json(indent=2), encoding="utf-8")
     return path
 
 

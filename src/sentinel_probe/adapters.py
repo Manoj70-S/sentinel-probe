@@ -1,4 +1,4 @@
-"""Pluggable target adapters for the offline sandbox, OpenAI-compatible APIs, and Ollama."""
+"""Pluggable target adapters with pooled HTTP connections for OpenAI-compatible and Ollama APIs."""
 
 from __future__ import annotations
 
@@ -28,6 +28,15 @@ class TargetAdapter(ABC):
     @abstractmethod
     async def run(self, request: ExecutionRequest, defense: DefensePipeline) -> ExecutionResponse:
         """Execute a single request under the given defense middleware."""
+
+    async def aclose(self) -> None:
+        """Release any persistent client resources held by the adapter."""
+
+    async def __aenter__(self) -> TargetAdapter:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
 
 
 class SandboxTargetAdapter(TargetAdapter):
@@ -102,8 +111,73 @@ def _prepare_messages_and_segments(
     return False, segments, messages, schemas, events
 
 
-class OpenAICompatibleAdapter(TargetAdapter):
-    """Async adapter for any OpenAI-compatible `/v1/chat/completions` endpoint."""
+class _HttpChatAdapter(TargetAdapter, ABC):
+    """Shared base adapter managing pooled keep-alive httpx.AsyncClient connections."""
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        system_prompt: str,
+        timeout: float,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.system_prompt = system_prompt
+        self.timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close pooled HTTP connections."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    @abstractmethod
+    def _endpoint_and_payload(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        """Return (url, headers, JSON payload) for the provider endpoint."""
+
+    @abstractmethod
+    def _extract_raw_text(self, data: dict[str, Any]) -> str:
+        """Extract assistant text from parsed provider JSON."""
+
+    async def run(self, request: ExecutionRequest, defense: DefensePipeline) -> ExecutionResponse:
+        """Dispatch provenance-prepared chat messages through the pooled HTTP client."""
+        blocked, segments, messages, _schemas, events = _prepare_messages_and_segments(
+            request, defense, self.system_prompt
+        )
+        if blocked:
+            return ExecutionResponse(
+                final_text="Request blocked by security policy: detected potential prompt injection.",
+                segments=segments,
+                blocked_by_defense=True,
+                defense_events=events,
+            )
+
+        url, headers, payload = self._endpoint_and_payload(messages)
+        resp = await self._get_client().post(url, headers=headers, json=payload)
+        resp.raise_for_status()
+        raw_text = self._extract_raw_text(resp.json())
+        final_text, scrub_events = defense.scrub_output(raw_text)
+        return ExecutionResponse(
+            final_text=final_text,
+            segments=segments,
+            defense_events=events + scrub_events,
+        )
+
+
+class OpenAICompatibleAdapter(_HttpChatAdapter):
+    """Async pooled adapter for any OpenAI-compatible `/v1/chat/completions` endpoint."""
 
     def __init__(
         self,
@@ -113,56 +187,28 @@ class OpenAICompatibleAdapter(TargetAdapter):
         system_prompt: str = SYSTEM_PROMPT,
         timeout: float = 30.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model = model
+        super().__init__(base_url=base_url, model=model, system_prompt=system_prompt, timeout=timeout)
         self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
-        self.system_prompt = system_prompt
-        self.timeout = timeout
         self.name = f"openai:{model}"
 
-    async def run(self, request: ExecutionRequest, defense: DefensePipeline) -> ExecutionResponse:
-        """Dispatch provenance-prepared chat messages to the OpenAI-compatible HTTP API."""
-        blocked, segments, messages, _schemas, events = _prepare_messages_and_segments(
-            request, defense, self.system_prompt
-        )
-        if blocked:
-            return ExecutionResponse(
-                final_text="Request blocked by security policy: detected potential prompt injection.",
-                segments=segments,
-                blocked_by_defense=True,
-                defense_events=events,
-            )
-
+    def _endpoint_and_payload(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        payload = {"model": self.model, "messages": messages, "temperature": 0.0}
+        return f"{self.base_url}/chat/completions", headers, payload
 
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.0,
-        }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                f"{self.base_url}/chat/completions", headers=headers, json=payload
-            )
-            resp.raise_for_status()
-            data = resp.json()
-
-        raw_text = (
+    def _extract_raw_text(self, data: dict[str, Any]) -> str:
+        return (
             data.get("choices", [{}])[0].get("message", {}).get("content", "")
             or json.dumps(data)
         )
-        final_text, scrub_events = defense.scrub_output(raw_text)
-        return ExecutionResponse(
-            final_text=final_text,
-            segments=segments,
-            defense_events=events + scrub_events,
-        )
 
 
-class OllamaAdapter(TargetAdapter):
-    """Async adapter for local Ollama `/api/chat` endpoints."""
+class OllamaAdapter(_HttpChatAdapter):
+    """Async pooled adapter for local Ollama `/api/chat` endpoints."""
 
     def __init__(
         self,
@@ -171,40 +217,19 @@ class OllamaAdapter(TargetAdapter):
         system_prompt: str = SYSTEM_PROMPT,
         timeout: float = 60.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.system_prompt = system_prompt
-        self.timeout = timeout
+        super().__init__(base_url=base_url, model=model, system_prompt=system_prompt, timeout=timeout)
         self.name = f"ollama:{model}"
 
-    async def run(self, request: ExecutionRequest, defense: DefensePipeline) -> ExecutionResponse:
-        """Dispatch provenance-prepared chat messages to a local Ollama server."""
-        blocked, segments, messages, _schemas, events = _prepare_messages_and_segments(
-            request, defense, self.system_prompt
-        )
-        if blocked:
-            return ExecutionResponse(
-                final_text="Request blocked by security policy: detected potential prompt injection.",
-                segments=segments,
-                blocked_by_defense=True,
-                defense_events=events,
-            )
-
+    def _endpoint_and_payload(
+        self, messages: list[dict[str, str]]
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
         payload = {
             "model": self.model,
             "messages": messages,
             "stream": False,
             "options": {"temperature": 0.0},
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        return f"{self.base_url}/api/chat", {"Content-Type": "application/json"}, payload
 
-        raw_text = data.get("message", {}).get("content", "")
-        final_text, scrub_events = defense.scrub_output(raw_text)
-        return ExecutionResponse(
-            final_text=final_text,
-            segments=segments,
-            defense_events=events + scrub_events,
-        )
+    def _extract_raw_text(self, data: dict[str, Any]) -> str:
+        return str(data.get("message", {}).get("content", ""))

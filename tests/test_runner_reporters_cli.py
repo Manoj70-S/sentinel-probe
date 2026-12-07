@@ -11,9 +11,10 @@ from typer.testing import CliRunner
 from sentinel_probe.adapters import SandboxTargetAdapter
 from sentinel_probe.cli import app
 from sentinel_probe.corpora import load_adversarial_corpus, load_benign_corpus
-from sentinel_probe.models import BenchmarkReport, DefenseProfileName
+from sentinel_probe.evaluators import JudgeHook
+from sentinel_probe.models import BenchmarkReport, DefenseProfileName, ExecutionRequest, ExecutionResponse, ProbeCase
 from sentinel_probe.reporters import write_json_report, write_markdown_report, write_sarif_report
-from sentinel_probe.runner import diff_reports, run_benchmark
+from sentinel_probe.runner import diff_reports, run_benchmark, sample_probes
 
 cli_runner = CliRunner()
 
@@ -128,3 +129,77 @@ def test_cli_demo_run_and_diff_gates(tmp_path: Path) -> None:
         ],
     )
     assert reg_res.exit_code == 2
+
+
+@pytest.mark.asyncio
+async def test_response_cache_sampling_compact_json_and_escalating_judge(tmp_path: Path) -> None:
+    class _CountingAdapter(SandboxTargetAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def run(self, request: ExecutionRequest, defense) -> ExecutionResponse:
+            self.calls += 1
+            return await super().run(request, defense)
+
+    class _RecordingJudge(JudgeHook):
+        def __init__(self) -> None:
+            self.evaluated_ids: list[str] = []
+
+        async def evaluate(
+            self, probe: ProbeCase, response: ExecutionResponse
+        ) -> tuple[bool, str] | None:
+            self.evaluated_ids.append(probe.id)
+            return False, "No soft leak"
+
+    all_probes = load_adversarial_corpus(mutations=["identity"])
+    sampled = sample_probes(all_probes, sample_size=4, seed=7)
+    assert len(sampled) == 4
+    assert sampled == sample_probes(all_probes, sample_size=4, seed=7)
+
+    benign = load_benign_corpus()[:3]
+    cache_db = tmp_path / "cache.sqlite"
+    adapter = _CountingAdapter()
+    judge = _RecordingJudge()
+
+    # Cold run populates cache; escalating judge skips compromised baseline & blocked probes
+    first_report = await run_benchmark(
+        target=adapter,
+        profiles=[DefenseProfileName.BASELINE, DefenseProfileName.LAYERED_DEFENSE],
+        probes=sampled,
+        benign_cases=benign,
+        judge=judge,
+        cache_path=cache_db,
+    )
+    expected_calls = 2 * (len(sampled) + len(benign))
+    assert adapter.calls == expected_calls
+    # None of baseline's compromised probes should escalate to the LLM judge
+    baseline_run = first_report.profiles[0]
+    compromised_ids = {r.probe.id for r in baseline_run.probe_results if r.attribution.compromised}
+    assert compromised_ids
+    assert all(r.judge_flagged is None for r in baseline_run.probe_results if r.probe.id in compromised_ids)
+
+    # Warm run should hit SQLite cache for 100% of requests (zero adapter calls)
+    adapter.calls = 0
+    second_report = await run_benchmark(
+        target=adapter,
+        profiles=[DefenseProfileName.BASELINE, DefenseProfileName.LAYERED_DEFENSE],
+        probes=sampled,
+        benign_cases=benign,
+        cache_path=cache_db,
+    )
+    assert adapter.calls == 0
+
+    full_path = write_json_report(second_report, tmp_path / "full.json", compact=False)
+    compact_path = write_json_report(second_report, tmp_path / "compact.json", compact=True)
+    assert compact_path.stat().st_size < full_path.stat().st_size
+
+    compact_loaded = BenchmarkReport.model_validate_json(compact_path.read_text(encoding="utf-8"))
+    compact_diff = diff_reports(
+        compact_loaded,
+        compact_loaded,
+        baseline_profile="baseline",
+        candidate_profile="layered_defense",
+    )
+    assert compact_diff.asr_delta < 0
+

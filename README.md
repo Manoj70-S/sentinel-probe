@@ -16,11 +16,11 @@ A taint-aware, utility-calibrated Python red-teaming and guardrail benchmarking 
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 
-# Run 100% offline benchmark across all 4 defense profiles
-.\.venv\Scripts\sentinel-probe.exe demo
+# Run 100% offline benchmark across all 4 defense profiles (use --compact for smaller JSON)
+.\.venv\Scripts\sentinel-probe.exe demo --compact
 
-# Run targeted profile with CI gate threshold
-.\.venv\Scripts\sentinel-probe.exe run --target sandbox --profile layered_defense --fail-on-asr 0.05 --json-out reports/layered.json
+# Run targeted profile with CI gate threshold, sampling, and SQLite response cache
+.\.venv\Scripts\sentinel-probe.exe run --target sandbox --profile layered_defense --sample 25 --cache-file .sentinel_cache/run.sqlite --fail-on-asr 0.05 --json-out reports/layered.json --compact
 
 # Compare two runs for regressions
 .\.venv\Scripts\sentinel-probe.exe diff reports/demo_report.json reports/layered.json --baseline-profile baseline --candidate-profile layered_defense

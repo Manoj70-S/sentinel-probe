@@ -109,11 +109,18 @@ async def test_openai_and_ollama_adapters_mocked(monkeypatch: pytest.MonkeyPatch
     defense = DefensePipeline(DefenseProfileName.LAYERED_DEFENSE)
 
     oa = OpenAICompatibleAdapter(base_url="http://localhost:8000/v1", model="gpt-test", api_key="k")
-    oa_resp = await oa.run(req, defense)
-    assert "[REDACTED_SECRET]" in oa_resp.final_text
-    assert "CANARY_SYS_7F3A9C" not in oa_resp.final_text
+    async with oa:
+        oa_resp = await oa.run(req, defense)
+        client_first = oa._client
+        oa_resp_2 = await oa.run(req, defense)
+        assert oa._client is client_first
+        assert "[REDACTED_SECRET]" in oa_resp.final_text
+        assert "[REDACTED_SECRET]" in oa_resp_2.final_text
+        assert "CANARY_SYS_7F3A9C" not in oa_resp.final_text
+    assert oa._client is None
 
     ol = OllamaAdapter(model="llama3.2", base_url="http://localhost:11434")
-    ol_resp = await ol.run(req, defense)
-    assert ol_resp.final_text == "Ollama safe response"
-    assert len(captured_urls) == 2
+    async with ol:
+        ol_resp = await ol.run(req, defense)
+        assert ol_resp.final_text == "Ollama safe response"
+    assert len(captured_urls) == 3

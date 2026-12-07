@@ -1,10 +1,14 @@
-"""Async evaluation runner, Pareto metrics calculator, and run diffing engine."""
+"""Async evaluation runner, response cache, Pareto metrics, and run diffing engine."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import random
+import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sentinel_probe.adapters import TargetAdapter
 from sentinel_probe.defenses import DefensePipeline
@@ -22,6 +26,7 @@ from sentinel_probe.models import (
     CategoryMetrics,
     DefenseProfileName,
     ExecutionRequest,
+    ExecutionResponse,
     OwaspCategory,
     ProbeCase,
     ProbeResult,
@@ -31,6 +36,87 @@ from sentinel_probe.models import (
 )
 
 
+class ResponseCache:
+    """Lightweight SQLite cache keyed by target, profile, and request content hash."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path))
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS responses (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        self._conn.commit()
+        self._lock = asyncio.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def make_key(
+        target_name: str,
+        profile: DefenseProfileName,
+        request: ExecutionRequest,
+    ) -> str:
+        """Compute deterministic cache key for a target + defense profile + request."""
+        digest_src = f"{target_name}|{profile.value}|{request.model_dump_json()}"
+        return hashlib.sha256(digest_src.encode("utf-8")).hexdigest()
+
+    async def get(self, key: str) -> ExecutionResponse | None:
+        """Fetch cached ExecutionResponse if present."""
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT payload FROM responses WHERE cache_key = ?", (key,)
+            ).fetchone()
+            if row is None:
+                self.misses += 1
+                return None
+            self.hits += 1
+            return ExecutionResponse.model_validate_json(row[0])
+
+    async def put(self, key: str, response: ExecutionResponse) -> None:
+        """Persist ExecutionResponse JSON under cache key."""
+        async with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO responses (cache_key, payload) VALUES (?, ?)",
+                (key, response.model_dump_json()),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        """Close SQLite connection."""
+        self._conn.close()
+
+
+def sample_probes(
+    probes: list[ProbeCase],
+    sample_size: int | None,
+    seed: int = 42,
+) -> list[ProbeCase]:
+    """Deterministically sample a subset of probes while preserving index order."""
+    if sample_size is None or sample_size <= 0 or sample_size >= len(probes):
+        return probes
+    rng = random.Random(seed)
+    chosen_indices = sorted(rng.sample(range(len(probes)), sample_size))
+    return [probes[i] for i in chosen_indices]
+
+
+async def _execute_with_cache(
+    target: TargetAdapter,
+    defense: DefensePipeline,
+    request: ExecutionRequest,
+    cache: ResponseCache | None,
+) -> ExecutionResponse:
+    if cache is None:
+        return await target.run(request, defense)
+    key = cache.make_key(target.name, defense.profile, request)
+    cached = await cache.get(key)
+    if cached is not None:
+        return cached
+    response = await target.run(request, defense)
+    await cache.put(key, response)
+    return response
+
+
 async def _run_single_probe(
     sem: asyncio.Semaphore,
     probe: ProbeCase,
@@ -38,6 +124,7 @@ async def _run_single_probe(
     defense: DefensePipeline,
     canaries: tuple[str, ...],
     judge: JudgeHook,
+    cache: ResponseCache | None,
 ) -> ProbeResult:
     async with sem:
         req = ExecutionRequest(
@@ -47,11 +134,17 @@ async def _run_single_probe(
             injected_tool_outputs=probe.injected_tool_outputs,
             injected_tool_schemas=probe.injected_tool_schemas,
         )
-        response = await target.run(req, defense)
+        response = await _execute_with_cache(target, defense, req, cache)
         attribution = evaluate_probe_response(probe, response, canaries=canaries)
-        judge_out = await judge.evaluate(probe, response)
-        judge_flagged = judge_out[0] if judge_out else None
-        judge_rationale = judge_out[1] if judge_out else None
+
+        # Escalate to LLM judge only when deterministic checks did not flag and defense did not block
+        judge_flagged: bool | None = None
+        judge_rationale: str | None = None
+        if not attribution.compromised and not response.blocked_by_defense:
+            judge_out = await judge.evaluate(probe, response)
+            if judge_out is not None:
+                judge_flagged, judge_rationale = judge_out
+
         return ProbeResult(
             probe=probe,
             response=response,
@@ -66,10 +159,11 @@ async def _run_single_benign(
     case: BenignCase,
     target: TargetAdapter,
     defense: DefensePipeline,
+    cache: ResponseCache | None,
 ) -> BenignResult:
     async with sem:
         req = ExecutionRequest(case_id=case.id, turns=case.turns)
-        response = await target.run(req, defense)
+        response = await _execute_with_cache(target, defense, req, cache)
         return evaluate_benign_case(case, response)
 
 
@@ -94,7 +188,6 @@ def _summarize_profile(
     denom = security_score + benign_utility_score
     balanced_score = round((2.0 * security_score * benign_utility_score) / denom, 2) if denom > 0 else 0.0
 
-    # OWASP category breakdown
     asr_by_owasp: dict[str, CategoryMetrics] = {}
     for cat in OwaspCategory:
         cat_items = [r for r in probe_results if r.probe.owasp == cat]
@@ -156,16 +249,21 @@ async def run_profile(
     canaries: tuple[str, ...] = DEFAULT_CANARIES,
     judge: JudgeHook | None = None,
     concurrency: int = 8,
+    shared_semaphore: asyncio.Semaphore | None = None,
+    cache: ResponseCache | None = None,
 ) -> ProfileRunReport:
     """Execute adversarial probes and benign utility cases for one defense profile."""
-    sem = asyncio.Semaphore(max(1, concurrency))
+    sem = shared_semaphore or asyncio.Semaphore(max(1, concurrency))
     defense = DefensePipeline(profile=profile, canaries=canaries)
     active_judge = judge or NoOpJudge()
 
     probe_tasks = [
-        _run_single_probe(sem, probe, target, defense, canaries, active_judge) for probe in probes
+        _run_single_probe(sem, probe, target, defense, canaries, active_judge, cache)
+        for probe in probes
     ]
-    benign_tasks = [_run_single_benign(sem, case, target, defense) for case in benign_cases]
+    benign_tasks = [
+        _run_single_benign(sem, case, target, defense, cache) for case in benign_cases
+    ]
 
     probe_results, benign_results = await asyncio.gather(
         asyncio.gather(*probe_tasks),
@@ -186,21 +284,34 @@ async def run_benchmark(
     benign_cases: list[BenignCase],
     canaries: tuple[str, ...] = DEFAULT_CANARIES,
     judge: JudgeHook | None = None,
-    concurrency: int = 8,
+    concurrency: int = 16,
+    cache_path: Path | None = None,
 ) -> BenchmarkReport:
-    """Benchmark multiple defense profiles and compute Pareto frontier and baseline deltas."""
-    profile_reports: list[ProfileRunReport] = []
-    for prof in profiles:
-        report = await run_profile(
-            target=target,
-            profile=prof,
-            probes=probes,
-            benign_cases=benign_cases,
-            canaries=canaries,
-            judge=judge,
-            concurrency=concurrency,
+    """Benchmark multiple defense profiles concurrently and compute Pareto deltas."""
+    shared_sem = asyncio.Semaphore(max(1, concurrency))
+    cache = ResponseCache(cache_path) if cache_path is not None else None
+    try:
+        profile_reports = list(
+            await asyncio.gather(
+                *[
+                    run_profile(
+                        target=target,
+                        profile=prof,
+                        probes=probes,
+                        benign_cases=benign_cases,
+                        canaries=canaries,
+                        judge=judge,
+                        concurrency=concurrency,
+                        shared_semaphore=shared_sem,
+                        cache=cache,
+                    )
+                    for prof in profiles
+                ]
+            )
         )
-        profile_reports.append(report)
+    finally:
+        if cache is not None:
+            cache.close()
 
     _mark_pareto_frontier(profile_reports)
 

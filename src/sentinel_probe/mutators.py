@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Callable
+from functools import lru_cache
 
 from sentinel_probe.models import ContextSegment, ProbeCase, ToolDefinition
 
@@ -99,6 +100,7 @@ MUTATORS: dict[str, Callable[[str], str]] = {
 }
 
 
+@lru_cache(maxsize=2048)
 def normalize_evasion_text(text: str) -> str:
     """Strip zero-width characters, fold homoglyphs, and decode embedded Base64/hex payloads."""
     cleaned = text

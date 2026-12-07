@@ -1,7 +1,7 @@
 # Sentinel Probe Security & Utility Evaluation Report
 
 - **Target:** `sandbox_enterprise_agent`
-- **Generated (UTC):** `2026-12-07T13:24:52.554442+00:00`
+- **Generated (UTC):** `2026-12-07T13:30:42.667943+00:00`
 - **Profiles Evaluated:** `baseline, structural_isolation, egress_guard, layered_defense`
 
 ## Security x Utility Defense Delta Matrix

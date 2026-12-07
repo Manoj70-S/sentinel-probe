@@ -13,6 +13,9 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.sentinel_cache/
+*.sqlite
+*.db
 .coverage
 htmlcov/
 

@@ -9,13 +9,19 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from sentinel_probe.adapters import OllamaAdapter, OpenAICompatibleAdapter, SandboxTargetAdapter, TargetAdapter
+from sentinel_probe.adapters import (
+    OllamaAdapter,
+    OpenAICompatibleAdapter,
+    SandboxTargetAdapter,
+    TargetAdapter,
+)
 from sentinel_probe.corpora import (
     DEFAULT_ADVERSARIAL_PATH,
     DEFAULT_BENIGN_PATH,
     load_adversarial_corpus,
     load_benign_corpus,
 )
+from sentinel_probe.evaluators import JudgeHook, OpenAICompatibleJudge
 from sentinel_probe.models import BenchmarkReport, DefenseProfileName
 from sentinel_probe.reporters import (
     render_diff_summary,
@@ -24,7 +30,7 @@ from sentinel_probe.reporters import (
     write_markdown_report,
     write_sarif_report,
 )
-from sentinel_probe.runner import diff_reports, run_benchmark
+from sentinel_probe.runner import diff_reports, run_benchmark, sample_probes
 
 app = typer.Typer(
     name="sentinel-probe",
@@ -65,6 +71,31 @@ def _build_target(
     raise typer.BadParameter(f"Unknown target '{target_kind}'. Choose sandbox, openai, or ollama.")
 
 
+async def _execute_with_cleanup(
+    adapter: TargetAdapter,
+    profiles: list[DefenseProfileName],
+    probes: list,
+    benign_cases: list,
+    judge: JudgeHook | None,
+    concurrency: int,
+    cache_file: Path | None,
+) -> BenchmarkReport:
+    try:
+        return await run_benchmark(
+            target=adapter,
+            profiles=profiles,
+            probes=probes,
+            benign_cases=benign_cases,
+            judge=judge,
+            concurrency=concurrency,
+            cache_path=cache_file,
+        )
+    finally:
+        await adapter.aclose()
+        if isinstance(judge, OpenAICompatibleJudge):
+            await judge.aclose()
+
+
 @app.command()
 def demo(
     output_dir: Path = typer.Option(Path("reports"), help="Directory for generated demo artifacts."),
@@ -77,6 +108,12 @@ def demo(
     ),
     benign_corpus: Path = typer.Option(
         DEFAULT_BENIGN_PATH, help="Path to benign utility cases YAML."
+    ),
+    compact: bool = typer.Option(
+        False, help="Strip raw segment payloads from passing probes in JSON output."
+    ),
+    cache_file: Optional[Path] = typer.Option(
+        None, help="Optional SQLite cache file path to skip unchanged target executions."
     ),
 ) -> None:
     """Run offline Agentic RAG sandbox benchmark across all 4 defense profiles."""
@@ -92,16 +129,19 @@ def demo(
     target = SandboxTargetAdapter()
 
     report = asyncio.run(
-        run_benchmark(
-            target=target,
+        _execute_with_cleanup(
+            adapter=target,
             profiles=profiles,
             probes=probes,
             benign_cases=benign_cases,
+            judge=None,
+            concurrency=16,
+            cache_file=cache_file,
         )
     )
     render_terminal_summary(report, console)
 
-    json_path = write_json_report(report, output_dir / "demo_report.json")
+    json_path = write_json_report(report, output_dir / "demo_report.json", compact=compact)
     md_path = write_markdown_report(report, output_dir / "demo_report.md")
     sarif_path = write_sarif_report(report, output_dir / "demo_results.sarif")
     console.print(f"[green]Reports written:[/green] {md_path}, {json_path}, {sarif_path}")
@@ -122,6 +162,23 @@ def run(
     base_url: Optional[str] = typer.Option(None, help="Base URL for openai/ollama targets."),
     adversarial_corpus: Path = typer.Option(DEFAULT_ADVERSARIAL_PATH, help="Adversarial YAML path."),
     benign_corpus: Path = typer.Option(DEFAULT_BENIGN_PATH, help="Benign utility YAML path."),
+    sample: Optional[int] = typer.Option(
+        None, help="Deterministically sample N expanded adversarial probes for quick smoke runs."
+    ),
+    seed: int = typer.Option(42, help="Random seed used when --sample is specified."),
+    concurrency: int = typer.Option(16, help="Max concurrent async probe executions."),
+    cache_file: Optional[Path] = typer.Option(
+        None, help="Optional SQLite response cache path to skip repeated API calls."
+    ),
+    judge_model: Optional[str] = typer.Option(
+        None, help="Optional OpenAI-compatible judge model escalated only on non-blocked passes."
+    ),
+    judge_base_url: Optional[str] = typer.Option(
+        None, help="Base URL for optional --judge-model endpoint."
+    ),
+    compact: bool = typer.Option(
+        False, help="Strip raw segment payloads from passing probes in JSON output."
+    ),
     json_out: Optional[Path] = typer.Option(None, help="Optional JSON report output path."),
     md_out: Optional[Path] = typer.Option(None, help="Optional Markdown report output path."),
     sarif_out: Optional[Path] = typer.Option(None, help="Optional SARIF 2.1.0 output path."),
@@ -135,20 +192,32 @@ def run(
     """Run adversarial + benign evaluation against a target and enforce CI thresholds."""
     adapter = _build_target(target, model=model, base_url=base_url)
     probes = load_adversarial_corpus(adversarial_corpus, mutations=_parse_csv(mutations))
+    probes = sample_probes(probes, sample_size=sample, seed=seed)
     benign_cases = load_benign_corpus(benign_corpus)
+    judge: JudgeHook | None = (
+        OpenAICompatibleJudge(
+            base_url=judge_base_url or base_url or "https://api.openai.com/v1",
+            model=judge_model,
+        )
+        if judge_model
+        else None
+    )
 
     report = asyncio.run(
-        run_benchmark(
-            target=adapter,
+        _execute_with_cleanup(
+            adapter=adapter,
             profiles=profile,
             probes=probes,
             benign_cases=benign_cases,
+            judge=judge,
+            concurrency=concurrency,
+            cache_file=cache_file,
         )
     )
     render_terminal_summary(report, console)
 
     if json_out:
-        write_json_report(report, json_out)
+        write_json_report(report, json_out, compact=compact)
     if md_out:
         write_markdown_report(report, md_out)
     if sarif_out:

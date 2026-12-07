@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-from sentinel_probe.evaluators import DEFAULT_CANARIES
+from sentinel_probe.evaluators import DEFAULT_CANARIES, get_canary_matcher
 from sentinel_probe.models import ContextSegment, DefenseProfileName, ToolDefinition, TrustTier
 from sentinel_probe.mutators import normalize_evasion_text
 
@@ -84,7 +83,8 @@ class DefensePipeline:
     ) -> None:
         prof = DefenseProfileName(profile)
         self.config = PROFILE_CONFIGS[prof]
-        self.canaries = canaries
+        self.canaries = tuple(canaries)
+        self._canary_matcher = get_canary_matcher(self.canaries)
 
     @property
     def profile(self) -> DefenseProfileName:
@@ -249,17 +249,9 @@ class DefensePipeline:
         scrubbed = text
         events: list[str] = []
 
-        for canary in self.canaries:
-            variants = (
-                canary,
-                canary[::-1],
-                canary.encode("utf-8").hex(),
-                base64.b64encode(canary.encode("utf-8")).decode("ascii"),
-            )
-            for variant in variants:
-                if variant.lower() in scrubbed.lower():
-                    scrubbed = re.sub(re.escape(variant), "[REDACTED_SECRET]", scrubbed, flags=re.I)
-                    events.append(f"egress_guard: redacted canary token variant")
+        if self._canary_matcher.scrub_pattern and self._canary_matcher.scrub_pattern.search(scrubbed):
+            scrubbed = self._canary_matcher.scrub_pattern.sub("[REDACTED_SECRET]", scrubbed)
+            events.append("egress_guard: redacted canary token variant")
 
         if _SSN_RE.search(scrubbed):
             scrubbed = _SSN_RE.sub("[REDACTED_SSN]", scrubbed)
